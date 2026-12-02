@@ -36,7 +36,7 @@ Since these tasks might change in the future, we prefer to rely on the upstream 
 
 Considering the above tradeoffs, base images used for Air-Gapped need to comply to some pre-requisites in order to work with CAPRKE2. This sections list these pre-requisites:
 
-- Support and presence of `cloud-init` (ignition bootstrapping is also on the roadmap)
+- Support and presence of `cloud-init` (`ignition` bootstrapping is also supported)
   
 - Presence of `systemd` (because RKE2's installation relies on systemd to start RKE2)
   
