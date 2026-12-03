@@ -91,12 +91,20 @@ func canUpdateMachineSpec(current, desired *clusterv1.MachineSpec) {
 	}
 }
 
-// canUpdateRKE2ConfigSpec declares that this extension can update:
-// * RKE2ConfigSpec.Files.
-func canUpdateRKE2ConfigSpec(current, desired *bootstrapv1.RKE2ConfigSpec) {
+// applyInPlaceRKE2ConfigChanges claims Files only when the upgrade plan can preserve their ownership.
+func applyInPlaceRKE2ConfigChanges(current, desired *bootstrapv1.RKE2ConfigSpec) error {
+	// The plan writes all desired files, even when only the RKE2 version changes.
+	for _, file := range desired.Files {
+		if _, _, err := parseOwner(file.Owner); err != nil {
+			return errors.Wrapf(err, "file %s", file.Path)
+		}
+	}
+
 	if !reflect.DeepEqual(current.Files, desired.Files) {
 		current.Files = desired.Files
 	}
+
+	return nil
 }
 
 // canDownloadUpgradeImage returns true if a Machine can download the RKE2 upgrade image.
@@ -145,13 +153,14 @@ func (h *ExtensionHandlers) DoCanUpdateMachine(
 		return
 	}
 
-	// Declare changes that this Runtime Extension can update in-place.
+	if err := applyInPlaceRKE2ConfigChanges(&currentRKE2Config.Spec, &desiredRKE2Config.Spec); err != nil {
+		log.Info("Machine needs replacement because of bootstrap file ownership", "reason", err.Error())
+		resp.Status = runtimehooksv1.ResponseStatusSuccess
 
-	// Machine
+		return
+	}
+
 	canUpdateMachineSpec(&currentMachine.Spec, &desiredMachine.Spec)
-
-	// BootstrapConfig (we can only update RKE2Configs)
-	canUpdateRKE2ConfigSpec(&currentRKE2Config.Spec, &desiredRKE2Config.Spec)
 
 	err = h.computeCanUpdateMachineResponse(req, resp, currentMachine, currentBootstrapConfig)
 	if err != nil {
@@ -203,13 +212,14 @@ func (h *ExtensionHandlers) DoCanUpdateMachineSet(
 		return
 	}
 
-	// Declare changes that this Runtime Extension can update in-place.
+	if err := applyInPlaceRKE2ConfigChanges(&currentRKE2ConfigTemplate.Spec.Template.Spec, &desiredRKE2ConfigTemplate.Spec.Template.Spec); err != nil {
+		log.Info("MachineSet needs replacement because of bootstrap file ownership", "reason", err.Error())
+		resp.Status = runtimehooksv1.ResponseStatusSuccess
 
-	// MachineSet
+		return
+	}
+
 	canUpdateMachineSpec(&currentMachineSet.Spec.Template.Spec, &desiredMachineSet.Spec.Template.Spec)
-
-	// BootstrapConfig (we can only update RKE2ConfigTemplates)
-	canUpdateRKE2ConfigSpec(&currentRKE2ConfigTemplate.Spec.Template.Spec, &desiredRKE2ConfigTemplate.Spec.Template.Spec)
 
 	err = h.computeCanUpdateMachineSetResponse(req, resp, currentMachineSet, currentBootstrapConfigTemplate)
 	if err != nil {
