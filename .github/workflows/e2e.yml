@@ -8,7 +8,7 @@ on:
 
 jobs:
   e2e-tests:
-    runs-on: runs-on,runner=4cpu-linux-x64,run-id=${{ github.run_id }}
+    runs-on: runs-on,runner=4cpu-linux-x64,image=ubuntu24-full-x64,run-id=${{ github.run_id }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -38,7 +38,7 @@ jobs:
     # arm64 has no runtime coverage elsewhere. Keep it informational until
     # it has a stable track record.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: runs-on,runner=4cpu-linux-arm64,run-id=${{ github.run_id }}
+    runs-on: runs-on,runner=4cpu-linux-arm64,image=ubuntu24-full-arm64,run-id=${{ github.run_id }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
