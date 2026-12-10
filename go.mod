@@ -1,6 +1,6 @@
 module github.com/rancher/cluster-api-provider-rke2
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/coreos/butane v0.29.0
