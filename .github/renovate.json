@@ -35,6 +35,14 @@
         "google.golang.org/grpc"
       ],
       "enabled": false
+    },
+    {
+      "description": "Opt into the shared automerge preset for eligible patch and minor updates.",
+      "matchBaseBranches": [
+        "main",
+        "/^release-.*/"
+      ],
+      "extends": ["github>rancher/renovate-config//automerge#release"]
     }
   ]
 }
