@@ -45,6 +45,8 @@ import (
 	kubeyaml "sigs.k8s.io/yaml"
 
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	"sigs.k8s.io/cluster-api/controllers/clustercache"
+	"sigs.k8s.io/cluster-api/controllers/remote"
 	"sigs.k8s.io/cluster-api/feature"
 	"sigs.k8s.io/cluster-api/util"
 	"sigs.k8s.io/cluster-api/util/annotations"
@@ -73,8 +75,10 @@ const (
 type RKE2ConfigReconciler struct {
 	client.Client
 
-	RKE2InitLock RKE2InitLock
-	Scheme       *runtime.Scheme
+	RKE2InitLock        RKE2InitLock
+	Scheme              *runtime.Scheme
+	SecretCachingClient client.Client
+	ClusterCache        clustercache.ClusterCache
 
 	joinServers roundRobin
 }
@@ -226,6 +230,11 @@ func (r *RKE2ConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 	// Status is ready means a config has been generated.
 	if ptr.Deref(scope.Config.Status.Initialization.DataSecretCreated, false) {
+		if scope.HasMachineOwner() && !scope.HasControlPlaneOwner() && !util.IsControlPlaneMachine(scope.Machine) &&
+			len(scope.Config.Spec.AgentConfig.NodeAnnotations) > 0 {
+			return r.reconcileWorkerNodeAnnotations(ctx, scope)
+		}
+
 		// In any other case just return as the config is already generated and need not be generated again.
 		return ctrl.Result{}, nil
 	}
@@ -263,9 +272,36 @@ func (r *RKE2ConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 }
 
 // SetupWithManager sets up the controller with the Manager.
-func (r *RKE2ConfigReconciler) SetupWithManager(mgr ctrl.Manager, concurrency int) error {
+func (r *RKE2ConfigReconciler) SetupWithManager(
+	ctx context.Context, mgr ctrl.Manager, clientQPS float32,
+	clientBurst, clusterCacheConcurrency, concurrency int,
+) error {
 	if r.RKE2InitLock == nil {
 		r.RKE2InitLock = locking.NewControlPlaneInitMutex(mgr.GetClient())
+	}
+
+	if r.ClusterCache == nil {
+		clusterCache, err := clustercache.SetupWithManager(ctx, mgr, clustercache.Options{
+			SecretClient: r.SecretCachingClient,
+			Client: clustercache.ClientOptions{
+				QPS:       clientQPS,
+				Burst:     clientBurst,
+				UserAgent: remote.DefaultClusterAPIUserAgent("rke2-bootstrap-controller"),
+				Cache: clustercache.ClientCacheOptions{
+					DisableFor: []client.Object{
+						&corev1.ConfigMap{},
+						&corev1.Secret{},
+					},
+				},
+			},
+		}, controller.Options{
+			MaxConcurrentReconciles: clusterCacheConcurrency,
+		})
+		if err != nil {
+			return fmt.Errorf("unable to create cluster cache tracker: %w", err)
+		}
+
+		r.ClusterCache = clusterCache
 	}
 
 	builder := ctrl.NewControllerManagedBy(mgr).
@@ -1166,6 +1202,90 @@ func generateFilesFromManifestConfig(
 	}
 
 	return
+}
+
+func (r *RKE2ConfigReconciler) reconcileWorkerNodeAnnotations(ctx context.Context, scope *Scope) (ctrl.Result, error) {
+	if !scope.Cluster.DeletionTimestamp.IsZero() || !scope.Machine.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+
+	if !scope.Machine.Status.NodeRef.IsDefined() {
+		// Machine watch re-enqueues once NodeRef is populated.
+		scope.Logger.V(1).Info("Waiting for Machine status.nodeRef to be set before applying node annotations")
+
+		return ctrl.Result{}, nil
+	}
+
+	if r.ClusterCache == nil {
+		return ctrl.Result{}, errors.New("cluster cache is not configured")
+	}
+
+	workloadClient, err := r.ClusterCache.GetClient(ctx, util.ObjectKey(scope.Cluster))
+	if err != nil {
+		if errors.Is(err, clustercache.ErrClusterNotConnected) {
+			scope.Logger.V(1).Info("Workload cluster is not connected yet, requeuing node annotation reconciliation", "error", err)
+
+			return ctrl.Result{RequeueAfter: DefaultRequeueAfter}, nil
+		}
+
+		return ctrl.Result{}, fmt.Errorf("getting workload cluster client: %w", err)
+	}
+
+	nodeName := scope.Machine.Status.NodeRef.Name
+	node := &corev1.Node{}
+
+	if err := workloadClient.Get(ctx, client.ObjectKey{Name: nodeName}, node); err != nil {
+		if apierrors.IsNotFound(err) {
+			scope.Logger.V(1).Info("Workload node not found yet, requeuing node annotation reconciliation", "node", nodeName)
+
+			return ctrl.Result{RequeueAfter: DefaultRequeueAfter}, nil
+		}
+
+		return ctrl.Result{}, fmt.Errorf("getting workload node %s: %w", nodeName, err)
+	}
+
+	machineName, ok := node.Annotations[clusterv1.MachineAnnotation]
+	if !ok {
+		scope.Logger.V(1).Info("Workload node is missing machine annotation, requeuing", "node", nodeName, "annotation", clusterv1.MachineAnnotation)
+
+		return ctrl.Result{RequeueAfter: DefaultRequeueAfter}, nil
+	}
+
+	if machineName != scope.Machine.Name {
+		scope.Logger.Info("Skipping node annotation patch because node belongs to a different machine",
+			"node", nodeName, "nodeMachine", machineName, "machine", scope.Machine.Name)
+
+		return ctrl.Result{}, nil
+	}
+
+	if hasAllAnnotations(node.Annotations, scope.Config.Spec.AgentConfig.NodeAnnotations) {
+		return ctrl.Result{}, nil
+	}
+
+	patchHelper, err := patch.NewHelper(node, workloadClient)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("creating patch helper for workload node %s: %w", nodeName, err)
+	}
+
+	annotations.AddAnnotations(node, scope.Config.Spec.AgentConfig.NodeAnnotations)
+
+	if err := patchHelper.Patch(ctx, node); err != nil {
+		return ctrl.Result{}, fmt.Errorf("patching annotations on workload node %s: %w", nodeName, err)
+	}
+
+	scope.Logger.Info("Patched node annotations on worker node", "node", nodeName)
+
+	return ctrl.Result{}, nil
+}
+
+func hasAllAnnotations(existing, desired map[string]string) bool {
+	for k, v := range desired {
+		if actual, ok := existing[k]; !ok || actual != v {
+			return false
+		}
+	}
+
+	return true
 }
 
 func hasTaint(taints []string, target corev1.Taint) bool {

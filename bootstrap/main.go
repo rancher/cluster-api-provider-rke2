@@ -21,6 +21,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
@@ -30,7 +31,9 @@ import (
 	"github.com/spf13/pflag"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/selection"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	klog "k8s.io/klog/v2"
@@ -51,6 +54,7 @@ import (
 	controlplanev1beta1 "github.com/rancher/cluster-api-provider-rke2/controlplane/api/v1beta1"
 	controlplanev1 "github.com/rancher/cluster-api-provider-rke2/controlplane/api/v1beta2"
 	"github.com/rancher/cluster-api-provider-rke2/pkg/consts"
+	"github.com/rancher/cluster-api-provider-rke2/pkg/secret"
 	"github.com/rancher/cluster-api-provider-rke2/version"
 )
 
@@ -59,20 +63,23 @@ var (
 	setupLog = ctrl.Log.WithName("setup")
 
 	// flags.
-	enableLeaderElection        bool
-	leaderElectionLeaseDuration time.Duration
-	leaderElectionRenewDeadline time.Duration
-	leaderElectionRetryPeriod   time.Duration
-	watchFilterValue            string
-	profilerAddress             string
-	concurrencyNumber           int
-	syncPeriod                  time.Duration
-	watchNamespace              string
-	webhookPort                 int
-	webhookCertDir              string
-	healthAddr                  string
-	skipCRDMigrationPhases      []string
-	managerOptions              = flags.ManagerOptions{}
+	enableLeaderElection           bool
+	leaderElectionLeaseDuration    time.Duration
+	leaderElectionRenewDeadline    time.Duration
+	leaderElectionRetryPeriod      time.Duration
+	watchFilterValue               string
+	profilerAddress                string
+	concurrencyNumber              int
+	syncPeriod                     time.Duration
+	clusterCacheTrackerClientQPS   float32
+	clusterCacheTrackerClientBurst int
+	clusterCacheConcurrencyNumber  int
+	watchNamespace                 string
+	webhookPort                    int
+	webhookCertDir                 string
+	healthAddr                     string
+	skipCRDMigrationPhases         []string
+	managerOptions                 = flags.ManagerOptions{}
 )
 
 func init() {
@@ -117,6 +124,16 @@ func InitFlags(fs *pflag.FlagSet) {
 
 	fs.DurationVar(&syncPeriod, "sync-period", consts.DefaultSyncPeriod,
 		"The minimum interval at which watched resources are reconciled (e.g. 15m)")
+
+	fs.Float32Var(&clusterCacheTrackerClientQPS, "clustercachetracker-client-qps", 20,
+		"Maximum queries per second from the cluster cache tracker clients to the Kubernetes API server of workload clusters.")
+
+	fs.IntVar(&clusterCacheTrackerClientBurst, "clustercachetracker-client-burst", 30,
+		"Maximum number of queries allowed in one burst from cluster cache tracker clients "+
+			"to the Kubernetes API server of workload clusters.")
+
+	fs.IntVar(&clusterCacheConcurrencyNumber, "clustercache-concurrency", consts.DefaultClusterCacheConcurrency,
+		"Number of clusters to process simultaneously")
 
 	fs.StringVar(&watchNamespace, "namespace", "",
 		"Namespace that the controller watches to reconcile cluster-api objects. If unspecified, the controller watches for cluster-api objects across all namespaces.") //nolint:lll
@@ -173,6 +190,14 @@ func main() {
 		}
 	}
 
+	clusterSecretReq, err := labels.NewRequirement(clusterv1.ClusterNameLabel, selection.Exists, nil)
+	if err != nil {
+		setupLog.Error(err, "Unable to create secret cache label selector")
+		os.Exit(1)
+	}
+
+	clusterSecretCacheSelector := labels.NewSelector().Add(*clusterSecretReq)
+
 	ctrlOptions := ctrl.Options{
 		Scheme:                 scheme,
 		LeaderElection:         enableLeaderElection,
@@ -186,6 +211,23 @@ func main() {
 		Cache: cache.Options{
 			DefaultNamespaces: watchNamespaces,
 			SyncPeriod:        &syncPeriod,
+			ByObject: map[client.Object]cache.ByObject{
+				// Cache only cluster-labeled kubeconfig Secrets for secretCachingClient; mgr.GetClient bypasses the Secret cache.
+				&corev1.Secret{}: {
+					Label: clusterSecretCacheSelector,
+					Transform: func(in any) (any, error) {
+						if s, ok := in.(*corev1.Secret); ok {
+							s.SetManagedFields(nil)
+
+							if !strings.HasSuffix(s.Name, "-"+string(secret.Kubeconfig)) {
+								s.Data = nil
+							}
+						}
+
+						return in, nil
+					},
+				},
+			},
 		},
 		Client: client.Options{
 			Cache: &client.CacheOptions{
@@ -238,10 +280,25 @@ func setupChecks(mgr ctrl.Manager) {
 }
 
 func setupReconcilers(ctx context.Context, mgr ctrl.Manager) {
+	secretCachingClient, err := client.New(mgr.GetConfig(), client.Options{
+		HTTPClient: mgr.GetHTTPClient(),
+		Cache: &client.CacheOptions{
+			Reader: mgr.GetCache(),
+		},
+	})
+	if err != nil {
+		setupLog.Error(err, "unable to create secret caching client")
+		os.Exit(1)
+	}
+
 	if err := (&controllers.RKE2ConfigReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-	}).SetupWithManager(mgr, concurrencyNumber); err != nil {
+		Client:              mgr.GetClient(),
+		Scheme:              mgr.GetScheme(),
+		SecretCachingClient: secretCachingClient,
+	}).SetupWithManager(
+		ctx, mgr, clusterCacheTrackerClientQPS, clusterCacheTrackerClientBurst,
+		clusterCacheConcurrencyNumber, concurrencyNumber,
+	); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Rke2Config")
 		os.Exit(1)
 	}
