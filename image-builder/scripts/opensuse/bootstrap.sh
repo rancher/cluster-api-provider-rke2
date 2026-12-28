@@ -13,11 +13,11 @@ AWS_CLI_SUM="c78c02b818b14c5a2f745abc6752e73dcbd0bb5e65f10fb4363a48e9e720e2c0"
 # When updating RKE2_EXPECTED_VERSION, also update the checksums below from the
 # upstream sha256sum-amd64.txt for the new release before committing.
 # renovate: datasource=github-release-attachments depName=rancher/rke2
-RKE2_EXPECTED_VERSION="v1.37.3+rke2r1"
-# renovate: datasource=github-release-attachments depName=rancher/rke2 digestVersion=v1.37.3+rke2r1
-RKE2_SUM_images="cc170d55135cd4a7e6b72ec97d92e6f39111623413c10c0567515d3c26b74c55"
-# renovate: datasource=github-release-attachments depName=rancher/rke2 digestVersion=v1.37.3+rke2r1
-RKE2_SUM_tarball="500f3c7721f56b9a7765de6936995138e230022b94dee3b52fd2bec5eaa4eb51"
+RKE2_EXPECTED_VERSION="v1.37.4+rke2r1"
+# renovate: datasource=github-release-attachments depName=rancher/rke2 digestVersion=v1.37.4+rke2r1
+RKE2_SUM_images="2bc23acf46f447397124ac5f30689e51f79795badff6342c4b3479beffd6abaf"
+# renovate: datasource=github-release-attachments depName=rancher/rke2 digestVersion=v1.37.4+rke2r1
+RKE2_SUM_tarball="8af15059d5073d958b6f235357a4e80833aa564b795c98a0912c515b22349d70"
 
 setup_infrastructure () {
   if [[ "$1" == "aws" ]]; then
