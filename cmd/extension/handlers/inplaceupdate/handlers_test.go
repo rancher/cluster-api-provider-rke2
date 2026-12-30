@@ -102,7 +102,7 @@ func TestDoCanUpdateMachine_AbsorbsFilesAndVersion(t *testing.T) {
 	desiredMachine.Spec.Version = "v1.34.3"
 
 	currentRKE2 := baseRKE2Config()
-	desiredRKE2 := baseRKE2Config(bootstrapv1.File{Path: "/etc/rke2-test", Content: "after"})
+	desiredRKE2 := baseRKE2Config(bootstrapv1.File{Path: "/etc/rke2-test", Owner: "1000:1000", Content: "after"})
 
 	req := canUpdateRequest(
 		runtimehooksv1.CanUpdateMachineRequestObjects{
@@ -134,6 +134,33 @@ func TestDoCanUpdateMachine_AbsorbsFilesAndVersion(t *testing.T) {
 	// The extension is infra-agnostic and never claims an infra field, so the
 	// InfrastructureMachinePatch must stay undefined in the response.
 	g.Expect(resp.InfrastructureMachinePatch.IsDefined()).To(BeFalse())
+}
+
+func TestDoCanUpdateMachine_RequiresReplacementForUnchangedFileOwner(t *testing.T) {
+	g := NewWithT(t)
+	current := baseMachine()
+	desired := *current.DeepCopy()
+	desired.Spec.Version = "v1.34.3"
+	h := newHandlers(t, machinePlanSecret(desired.Namespace, desired.Name))
+	bootstrap := mustRaw(t, baseRKE2Config(bootstrapv1.File{Path: "/etc/rke2-test", Owner: "root:adm"}))
+
+	resp := &runtimehooksv1.CanUpdateMachineResponse{}
+	h.DoCanUpdateMachine(t.Context(), canUpdateRequest(
+		runtimehooksv1.CanUpdateMachineRequestObjects{Machine: current, BootstrapConfig: bootstrap},
+		runtimehooksv1.CanUpdateMachineRequestObjects{Machine: desired, BootstrapConfig: bootstrap},
+	), resp)
+
+	// The plan includes every desired file, even when only the version changed.
+	update := &runtimehooksv1.UpdateMachineResponse{}
+	h.DoUpdateMachine(t.Context(), &runtimehooksv1.UpdateMachineRequest{
+		Desired: runtimehooksv1.UpdateMachineRequestObjects{Machine: desired, BootstrapConfig: bootstrap},
+	}, update)
+	g.Expect(update.Status).To(Equal(runtimehooksv1.ResponseStatusFailure))
+	g.Expect(update.Message).To(ContainSubstring(`owner "root:adm" is not supported`))
+
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(resp.MachinePatch.IsDefined()).To(BeFalse())
+	g.Expect(resp.BootstrapConfigPatch.IsDefined()).To(BeFalse())
 }
 
 // Spec changes outside the allowlist (e.g. RKE2ConfigSpec.PreRKE2Commands)
@@ -208,7 +235,7 @@ func TestDoCanUpdateMachineSet_AbsorbsFilesAndVersionAtTemplateLevel(t *testing.
 	desiredMS.Spec.Template.Spec.Version = "v1.34.3"
 
 	currentRKE2Template := baseRKE2ConfigTemplate()
-	desiredRKE2Template := baseRKE2ConfigTemplate(bootstrapv1.File{Path: "/etc/rke2-test", Content: "after"})
+	desiredRKE2Template := baseRKE2ConfigTemplate(bootstrapv1.File{Path: "/etc/rke2-test", Owner: "root:root", Content: "after"})
 
 	req := &runtimehooksv1.CanUpdateMachineSetRequest{
 		Current: runtimehooksv1.CanUpdateMachineSetRequestObjects{
@@ -237,6 +264,30 @@ func TestDoCanUpdateMachineSet_AbsorbsFilesAndVersionAtTemplateLevel(t *testing.
 	// The extension is infra-agnostic and never claims an infra field, so the
 	// InfrastructureMachineTemplatePatch must stay undefined in the response.
 	g.Expect(resp.InfrastructureMachineTemplatePatch.IsDefined()).To(BeFalse())
+}
+
+func TestDoCanUpdateMachineSet_RequiresReplacementForNamedFileOwner(t *testing.T) {
+	g := NewWithT(t)
+	h := newHandlers(t)
+	current := baseMachineSet()
+	desired := *current.DeepCopy()
+	desired.Spec.Template.Spec.Version = "v1.34.3"
+	currentConfig := baseRKE2ConfigTemplate()
+	desiredConfig := baseRKE2ConfigTemplate(bootstrapv1.File{Path: "/etc/rke2-test", Owner: "root:adm"})
+
+	resp := &runtimehooksv1.CanUpdateMachineSetResponse{}
+	h.DoCanUpdateMachineSet(t.Context(), &runtimehooksv1.CanUpdateMachineSetRequest{
+		Current: runtimehooksv1.CanUpdateMachineSetRequestObjects{
+			MachineSet: current, BootstrapConfigTemplate: mustRaw(t, currentConfig),
+		},
+		Desired: runtimehooksv1.CanUpdateMachineSetRequestObjects{
+			MachineSet: desired, BootstrapConfigTemplate: mustRaw(t, desiredConfig),
+		},
+	}, resp)
+
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(resp.MachineSetPatch.IsDefined()).To(BeFalse())
+	g.Expect(resp.BootstrapConfigTemplatePatch.IsDefined()).To(BeFalse())
 }
 
 // Disallowed template-level fields (e.g. RKE2ConfigSpec.PreRKE2Commands) must
