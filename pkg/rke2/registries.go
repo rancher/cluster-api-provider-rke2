@@ -16,6 +16,13 @@ limitations under the License.
 package rke2
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"maps"
+	"path"
+	"slices"
+	"strings"
+
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
@@ -32,6 +39,9 @@ const (
 	cacert            string = "ca.crt"
 	tlskey            string = "tls.key"
 	tlscert           string = "tls.crt"
+
+	registryDirHashLen int = 8
+	maxRegistryDirLen  int = 200
 )
 
 // GenerateRegistries generates the registries.yaml file and the corresponding
@@ -40,6 +50,7 @@ func GenerateRegistries(rke2ConfigRegistry RegistryScope) (*Registry, []bootstra
 	registry := &Registry{}
 	files := []bootstrapv1.File{}
 	registry.Mirrors = make(map[string]Mirror)
+	registry.Configs = make(map[string]RegistryConfig)
 
 	for mirrorName, mirror := range rke2ConfigRegistry.Registry.Mirrors {
 		registry.Mirrors[mirrorName] = Mirror{
@@ -48,7 +59,8 @@ func GenerateRegistries(rke2ConfigRegistry RegistryScope) (*Registry, []bootstra
 		}
 	}
 
-	for configName, regConfig := range rke2ConfigRegistry.Registry.Configs {
+	for _, configName := range slices.Sorted(maps.Keys(rke2ConfigRegistry.Registry.Configs)) {
+		regConfig := rke2ConfigRegistry.Registry.Configs[configName]
 		registryConfig := RegistryConfig{}
 
 		if regConfig.TLS != (bootstrapv1.TLSConfig{}) {
@@ -73,21 +85,24 @@ func GenerateRegistries(rke2ConfigRegistry RegistryScope) (*Registry, []bootstra
 			}
 
 			registryConfig.TLS = &TLSConfig{}
+			certDir := path.Join(registryCertsPath, sanitizeRegistryDir(configName))
 
 			for _, secretEntry := range []string{tlscert, tlskey, cacert} {
 				if tlsSecret.Data[secretEntry] != nil {
+					filePath := path.Join(certDir, secretEntry)
+
 					files = append(files, bootstrapv1.File{
-						Path:    registryCertsPath + "/" + secretEntry,
+						Path:    filePath,
 						Content: string(tlsSecret.Data[secretEntry]),
 					})
 
 					switch secretEntry {
 					case tlscert:
-						registryConfig.TLS.CertFile = registryCertsPath + "/" + tlscert
+						registryConfig.TLS.CertFile = filePath
 					case tlskey:
-						registryConfig.TLS.KeyFile = registryCertsPath + "/" + tlskey
+						registryConfig.TLS.KeyFile = filePath
 					case cacert:
-						registryConfig.TLS.CAFile = registryCertsPath + "/" + cacert
+						registryConfig.TLS.CAFile = filePath
 					}
 				}
 			}
@@ -145,9 +160,45 @@ func GenerateRegistries(rke2ConfigRegistry RegistryScope) (*Registry, []bootstra
 			registryConfig.Auth = authData
 		}
 
-		registry.Configs = make(map[string]RegistryConfig)
 		registry.Configs[configName] = registryConfig
 	}
 
 	return registry, files, nil
+}
+
+// sanitizeRegistryDir returns a safe, collision-resistant directory name for a registry key.
+func sanitizeRegistryDir(configName string) string {
+	var b strings.Builder
+
+	changed := false
+
+	for _, r := range configName {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+
+			changed = true
+		}
+	}
+
+	sanitized := b.String()
+	if len(sanitized) > maxRegistryDirLen {
+		sanitized = sanitized[:maxRegistryDirLen]
+		changed = true
+	}
+
+	if sanitized == "" || sanitized == "." || sanitized == ".." {
+		sum := sha256.Sum256([]byte(configName))
+
+		return "registry-" + hex.EncodeToString(sum[:])[:registryDirHashLen]
+	}
+
+	if changed {
+		sum := sha256.Sum256([]byte(configName))
+
+		return sanitized + "-" + hex.EncodeToString(sum[:])[:registryDirHashLen]
+	}
+
+	return sanitized
 }
